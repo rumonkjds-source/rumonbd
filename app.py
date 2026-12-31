@@ -1,330 +1,616 @@
 import os
 import json
-import random
+import signal
+import subprocess
+import shutil
+import zipfile
+import hashlib
+import psutil
+import threading
 import time
-from urllib.parse import urlparse, parse_qs
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread, Lock, Event
-from collections import deque
-import requests
-from bs4 import BeautifulSoup
-import phonenumbers
-from phonenumbers import PhoneNumberFormat
-from random_user_agent.user_agent import UserAgent
-from random_user_agent.params import SoftwareName, OperatingSystem
+import urllib.request
+from pathlib import Path
+from functools import wraps
+from datetime import datetime, timedelta
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file, abort
+import io
 
-try:
-    from emailtools import generate
-except ImportError:
-    def generate(_domain="gmail"):
-        return f"user{random.randint(10000, 999999)}@gmail.com"
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", os.urandom(24).hex())
 
-# =========================================================
-# Directory Setup & Config
-# =========================================================
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-THREAD_LIMIT = 100 # Render Free Tier-এ ১০০ থ্রেড ক্র্যাশ করবে না
+BASE_DIR = Path(__file__).parent
+DATA_FILE = BASE_DIR / "data.json"
+SERVERS_DIR = BASE_DIR / "servers"
+SERVERS_DIR.mkdir(exist_ok=True)
 
-class TelegramState:
-    def __init__(self):
-        self.lock = Lock()
-        self.is_running = False
-        self.stop_event = Event()
-        self.target = ""
-        self.success_count = 0
-        self.error_count = 0
-        self.start_time = 0
-        self.logs = deque(maxlen=300)
-        self.log_seq = 0
+NORMAL_PASSWORD = os.environ.get("NORMAL_PASSWORD", "tahmid123")
 
-    def log(self, text):
-        if not text.startswith('SUCCESS'): return
-        with self.lock:
-            self.log_seq += 1
-            self.logs.append({"id": self.log_seq, "timestamp": time.time(), "log": text})
+RUNNING_PROCESSES = {}
 
-    def get_stats(self, since_id=0):
-        with self.lock:
-            return {
-                "running": self.is_running,
-                "target": self.target,
-                "success_count": self.success_count,
-                "error_count": self.error_count,
-                "uptime_seconds": int(time.time() - self.start_time) if self.start_time else 0,
-                "log_seq": self.log_seq,
-                "recent_logs": [l for l in self.logs if l["id"] > since_id]
-            }
+def load_data():
+    if DATA_FILE.exists():
+        try:
+            return json.loads(DATA_FILE.read_text())
+        except Exception:
+            pass
+    return {
+        "servers": {},
+        "users": {},
+        "settings": {
+            "maintenance": False,
+            "maintenance_msg": "System under maintenance.",
+            "theme_color": "#00ff41",
+            "normal_password": NORMAL_PASSWORD,
+            "site_name": "TAHMID CODEX",
+            "auto_restart_interval": 300
+        }
+    }
 
-    def inc_success(self):
-        with self.lock: self.success_count += 1
+def save_data(data):
+    DATA_FILE.write_text(json.dumps(data, indent=2, default=str))
 
-    def inc_error(self):
-        with self.lock: self.error_count += 1
+def hash_password(password):
+    return hashlib.sha256(password.encode()).hexdigest()
 
-    def reset_for_start(self, target):
-        with self.lock:
-            if self.is_running: return False
-            self.is_running = True
-            self.stop_event.clear()
-            self.target = target
-            self.start_time = time.time()
-            self.success_count = 0
-            self.error_count = 0
-            self.logs.clear()
-            return True
+def get_theme_color():
+    data = load_data()
+    return data.get("settings", {}).get("theme_color", "#00ff41")
 
-    def request_stop(self):
-        with self.lock:
-            if not self.is_running: return False
-            self.is_running = False
-            self.stop_event.set()
-            return True
+@app.context_processor
+def inject_theme():
+    return {"theme_color": get_theme_color()}
 
-state = TelegramState()
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get("username"):
+            return redirect(url_for("login"))
+        data = load_data()
+        settings = data.get("settings", {})
+        if settings.get("maintenance"):
+            return render_template(
+                "maintenance.html",
+                message=settings.get("maintenance_msg", "Under maintenance"),
+                site_name=settings.get("site_name", "TAHMID CODEX"),
+                theme_color=get_theme_color()
+            )
+        return f(*args, **kwargs)
+    return decorated
 
-# =========================================================
-# Headers & User Agents
-# =========================================================
-software_names = [SoftwareName.CHROME.value, SoftwareName.FIREFOX.value, SoftwareName.EDGE.value, SoftwareName.OPERA.value]
-operating_systems = [OperatingSystem.WINDOWS.value, OperatingSystem.LINUX.value, OperatingSystem.MAC.value]
-user_agent_rotator = UserAgent(software_names=software_names, operating_systems=operating_systems, limit=1200)
-
-BASE_HEADERS = {
-    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'accept-encoding': 'gzip, deflate, br',
-    'accept-language': 'en-US,en;q=0.9',
-    'cache-control': 'max-age=0',
-    'content-type': 'application/x-www-form-urlencoded',
-    'origin': 'https://telegram.org',
-    'referer': 'https://telegram.org/support',
-    'sec-ch-ua': '"Chromium";v="120", "Not(A:Brand";v="24", "Google Chrome";v="120"',
-    'sec-ch-ua-mobile': '?0',
-    'sec-ch-ua-platform': '"Windows"',
-    'sec-fetch-dest': 'document',
-    'sec-fetch-mode': 'navigate',
-    'sec-fetch-site': 'same-origin',
-    'sec-fetch-user': '?1',
-    'upgrade-insecure-requests': '1'
-}
-TIME_OUT = 15
-PROXIES_TYPES = ('http', 'socks4', 'socks5')
-
-# =========================================================
-# Core Functions
-# =========================================================
-def load_proxies(proxy_type):
-    filename = os.path.join(BASE_DIR, f"{proxy_type}_proxies.txt")
-    if not os.path.exists(filename):
-        return []
+def is_process_alive(pid):
     try:
-        with open(filename, "r", encoding="utf-8") as f:
-            return [p.strip() for p in f.readlines() if p.strip()]
-    except:
-        return []
+        if not pid:
+            return False
+        p = psutil.Process(pid)
+        return p.is_running() and p.status() not in [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD]
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
 
-def extract_csrf_token(html):
-    soup = BeautifulSoup(html, 'html.parser')
-    token_input = soup.find('input', {'name': 'csrf_token'})
-    return token_input.get('value', '') if token_input else None
+def kill_process(pid):
+    try:
+        p = psutil.Process(pid)
+        children = p.children(recursive=True)
+        p.terminate()
+        for child in children:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        try:
+            p.wait(timeout=5)
+        except psutil.TimeoutExpired:
+            p.kill()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
 
-def generate_phone():
+def get_run_command(runtime, main_file):
+    ext = Path(main_file).suffix.lower()
+    if runtime == "node" or ext in (".js", ".ts", ".mjs"):
+        return ["node", main_file]
+    elif runtime == "static":
+        return ["python", "-m", "http.server", "8080"]
+    else:
+        return ["python", "-u", main_file]
+
+def _sync_process_status():
+    data = load_data()
+    changed = False
+    for name, cfg in data["servers"].items():
+        pid = cfg.get("pid")
+        if pid and not is_process_alive(pid):
+            cfg["status"] = "stopped"
+            cfg["pid"] = None
+            changed = True
+    if changed:
+        save_data(data)
+
+_sync_process_status()
+
+# ==================== RENDER RESTART PREVENTION ====================
+def render_keep_alive():
     while True:
-        cc = "+{}".format(random.randint(1, 99))
-        nn = str(random.randint(1000000000, 9999999999))
         try:
-            p = phonenumbers.parse(cc + nn)
-            if phonenumbers.is_valid_number(p):
-                return phonenumbers.format_number(p, PhoneNumberFormat.E164)
-        except:
-            continue
+            time.sleep(600)
+            port = os.environ.get("PORT", 5000)
+            url = f"http://127.0.0.1:{port}/api/ping"
+            req = urllib.request.Request(url, headers={"User-Agent": "Render-KeepAlive/1.0"})
+            urllib.request.urlopen(req, timeout=10)
 
-def send_report(proxy, proxy_type, username):
-    if not state.is_running or state.stop_event.is_set():
-        return
-
-    USER_AGENT = user_agent_rotator.get_random_user_agent()
-    headers = BASE_HEADERS.copy()
-    headers['user-agent'] = USER_AGENT
-    url = 'https://telegram.org/support'
-    
-    try:
-        session = requests.Session()
-        proxy_dict = {'http': f'{proxy_type}://{proxy}', 'https': f'{proxy_type}://{proxy}'}
-        
-        # 1. GET Request (CSRF + Form)
-        response = session.get(url, proxies=proxy_dict, timeout=TIME_OUT, headers=headers)
-        if response.status_code != 200: 
-            state.inc_error()
-            return
-        
-        csrf_token = extract_csrf_token(response.text)
-        soup = BeautifulSoup(response.text, 'html.parser')
-        form = soup.find('form', action="/support")
-        if not form: 
-            state.inc_error()
-            return
-
-        # 2. Message Generation
-        try:
-            msg_file = os.path.join(BASE_DIR, 'message.txt')
-            with open(msg_file, 'r', encoding='utf-8') as f:
-                message = random.choice(f.readlines()).strip().replace('{username}', username)
-        except:
-            message = f"Please investigate {username}"
-
-        email = generate('gmail')
-        phone = generate_phone()
-
-        # 3. Build Form Data
-        data = {}
-        for input_tag in form.find_all(['input', 'textarea']):
-            name_attr = input_tag.get('name')
-            if not name_attr: continue
-            if name_attr == 'csrf_token': data[name_attr] = csrf_token
-            elif 'email' in name_attr.lower(): data[name_attr] = email
-            elif 'phone' in name_attr.lower(): data[name_attr] = phone
-            elif 'problem' in name_attr.lower() or 'message' in name_attr.lower(): data[name_attr] = message
-            else: data[name_attr] = input_tag.get('value', '')
-
-        textarea = form.find('textarea')
-        if textarea and textarea.get('name'):
-            data[textarea.get('name')] = message
-
-        # 4. POST Request
-        post_headers = headers.copy()
-        post_headers.pop('content-length', None)
-        post_headers['cookie'] = '; '.join([f"{k}={v}" for k, v in session.cookies.items()])
-        
-        response = session.post(url, data=data, headers=post_headers, timeout=TIME_OUT)
-        
-        if response.status_code == 200:
-            state.inc_success()
-            state.log(f"SUCCESS: {email} | Proxy: {proxy}")
-        else:
-            state.inc_error()
-            
-    except Exception:
-        state.inc_error()
-
-def get_views_from_proxies(proxy_type, proxies, username):
-    for proxy in proxies:
-        if not state.is_running or state.stop_event.is_set():
-            break
-        send_report(proxy, proxy_type, username)
-        # Render সার্ভার যাতে ওভারলোড না হয়, তাই ছোট ডিলে
-        time.sleep(random.uniform(0.1, 0.3))
-
-def worker_loop(target_username):
-    state.log(f"SUCCESS: Worker initiated for target: {target_username}")
-
-    while state.is_running and not state.stop_event.is_set():
-        threads = []
-        for proxy_type in PROXIES_TYPES:
-            if state.stop_event.is_set(): break
-
-            proxies = load_proxies(proxy_type)
-            if not proxies: continue
-
-            # Chunking (প্রতি ব্যাচে ৫০টি থ্রেড)
-            chunked = [proxies[i:i + 50] for i in range(0, len(proxies), 50)]
-            for chunk in chunked:
-                if state.stop_event.is_set(): break
-                t = Thread(target=get_views_from_proxies, args=(proxy_type, chunk, target_username), daemon=True)
-                threads.append(t)
-                t.start()
-
-        for t in threads:
-            while t.is_alive():
-                if state.stop_event.is_set(): break
-                t.join(timeout=0.5)
-
-        if state.stop_event.is_set(): break
-        time.sleep(2)
-
-# =========================================================
-# HTTP Server
-# =========================================================
-class handler(BaseHTTPRequestHandler):
-    def _send_json(self, status_code, data):
-        body = json.dumps(data).encode('utf-8')
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_html(self, status_code, html):
-        body = html.encode('utf-8')
-        self.send_response(status_code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format, *args): pass
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
-        
-        command = params.get("command", [""])[0].lower()
-        raw_link = params.get("link", [""])[0].strip()
-        
-        username = raw_link.split('t.me/')[-1].split('/')[0].lstrip('@') if 't.me/' in raw_link else raw_link.lstrip('@')
-
-        if command == "/start":
-            if not username:
-                return self._send_json(400, {"status": "error", "message": "Missing link"})
-            if not state.reset_for_start(username):
-                return self._send_json(409, {"status": "error", "message": f"Task already running for {state.target}"})
-            
-            Thread(target=worker_loop, args=(username,), daemon=True).start()
-            return self._send_json(200, {"status": "success", "message": f"Started for {username}"})
-
-        elif command == "/stop":
-            if not state.request_stop():
-                return self._send_json(200, {"status": "idle", "message": "Not running"})
-            return self._send_json(200, {"status": "success", "message": "Stopping"})
-
-        elif command == "/logs":
-            if params.get("stream", ["0"])[0] == "1":
-                return self._stream_logs()
-            since_id = int(params.get("since_id", ["0"])[0])
-            return self._send_json(200, {"status": "success", "data": state.get_stats(since_id)})
-        
-        elif command == "" and parsed.path in ("/", "/index.html", "/dashboard"):
-            html_path = os.path.join(BASE_DIR, "index.html")
-            if os.path.exists(html_path):
-                with open(html_path, "r", encoding="utf-8") as f:
-                    html_content = f.read()
-                return self._send_html(200, html_content)
-            else:
-                return self._send_html(404, "<h1>index.html not found!</h1>")
-
-        return self._send_json(400, {"status": "error", "message": "Invalid Command"})
-
-    def _stream_logs(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        
-        last_seq = 0
-        try:
-            while True:
-                stats = state.get_stats(since_id=last_seq)
-                self.wfile.write(f"data: {json.dumps(stats)}\n\n".encode('utf-8'))
-                self.wfile.flush()
-                if stats["recent_logs"]:
-                    last_seq = stats["recent_logs"][-1]["id"]
-                if not stats["running"] and stats["log_seq"] == last_seq: break
-                time.sleep(1)
-        except:
+            external_url = os.environ.get("RENDER_EXTERNAL_URL")
+            if external_url:
+                ping_url = f"{external_url}/api/ping"
+                req2 = urllib.request.Request(ping_url, headers={"User-Agent": "Render-KeepAlive/1.0"})
+                urllib.request.urlopen(req2, timeout=10)
+        except Exception:
             pass
 
+threading.Thread(target=render_keep_alive, daemon=True).start()
+
+@app.route("/api/ping")
+def ping():
+    return "pong", 200
+
+def keep_alive():
+    while True:
+        time.sleep(240)
+        try:
+            url = os.environ.get("RENDER_EXTERNAL_URL")
+            if url:
+                ping_url = f"{url}/api/ping"
+            else:
+                port = os.environ.get("PORT", 5000)
+                ping_url = f"http://127.0.0.1:{port}/api/ping"
+            req = urllib.request.Request(ping_url, headers={"User-Agent": "KeepAlive-Bot/1.0"})
+            urllib.request.urlopen(req, timeout=10)
+        except Exception:
+            pass
+
+threading.Thread(target=keep_alive, daemon=True).start()
+
+# ==================== AUTO RESTART SYSTEM ====================
+def auto_restart_server(name):
+    try:
+        data = load_data()
+        cfg = data["servers"].get(name)
+        if not cfg:
+            return
+
+        pid = cfg.get("pid")
+        if pid and is_process_alive(pid):
+            kill_process(pid)
+            if name in RUNNING_PROCESSES:
+                try:
+                    RUNNING_PROCESSES[name]["proc"].terminate()
+                    RUNNING_PROCESSES[name]["log_file"].close()
+                except Exception:
+                    pass
+                del RUNNING_PROCESSES[name]
+
+        main_file = cfg.get("main_file") or "main.py"
+        main_cmd = cfg.get("main_command") or ""
+        extract_dir = SERVERS_DIR / name / "extracted"
+        main_path = extract_dir / main_file
+        if not main_path.exists():
+            return
+
+        log_path = SERVERS_DIR / name / "logs.txt"
+        if main_cmd:
+            cmd = main_cmd.split()
+        else:
+            cmd = get_run_command(cfg.get("runtime", "python"), main_file)
+        env = os.environ.copy()
+        env["PORT"] = str(cfg.get("port", 8080))
+
+        with open(log_path, "a") as lf:
+            lf.write(f"\n{'='*50}\n[{datetime.now().isoformat()}] AUTO-RESTART triggered\n{'='*50}\n")
+        log_file = open(log_path, "a")
+        proc = subprocess.Popen(cmd, cwd=str(extract_dir), stdout=log_file, stderr=log_file, env=env, preexec_fn=os.setsid)
+        RUNNING_PROCESSES[name] = {"proc": proc, "log_file": log_file}
+        cfg["status"] = "running"
+        cfg["pid"] = proc.pid
+        data["servers"][name] = cfg
+        save_data(data)
+    except Exception as e:
+        print(f"Auto-restart error for {name}: {e}")
+
+def auto_restart_monitor():
+    while True:
+        try:
+            data = load_data()
+            settings = data.get("settings", {})
+            interval = settings.get("auto_restart_interval", 300)
+
+            for name, cfg in data["servers"].items():
+                pid = cfg.get("pid")
+                if pid and not is_process_alive(pid):
+                    cfg["status"] = "stopped"
+                    cfg["pid"] = None
+                    save_data(data)
+
+                if cfg.get("status") == "stopped":
+                    main_file = cfg.get("main_file") or "main.py"
+                    extract_dir = SERVERS_DIR / name / "extracted"
+                    if (extract_dir / main_file).exists():
+                        threading.Thread(target=auto_restart_server, args=[name], daemon=True).start()
+
+            time.sleep(interval)
+        except Exception:
+            time.sleep(30)
+
+threading.Thread(target=auto_restart_monitor, daemon=True).start()
+
+# ==================== LOGIN ====================
+@app.route("/", methods=["GET", "POST"])
+def login():
+    if session.get("username"):
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+        password = request.form.get("password", "").strip()
+        data = load_data()
+        settings = data.get("settings", {})
+        normal_pass = settings.get("normal_password", NORMAL_PASSWORD)
+
+        if password != normal_pass:
+            return render_template("login.html", error="Wrong password", theme_color=get_theme_color(), site_name=settings.get("site_name", "TAHMID CODEX"))
+
+        username = "admin"
+        user = data["users"].get(username)
+        if not user:
+            data["users"][username] = {
+                "joined": datetime.now().isoformat(),
+                "password_hash": hash_password(password)
+            }
+            save_data(data)
+        else:
+            if user.get("password_hash") != hash_password(password):
+                data["users"][username]["password_hash"] = hash_password(password)
+                save_data(data)
+
+        session["username"] = username
+        return redirect(url_for("dashboard"))
+
+    data = load_data()
+    settings = data.get("settings", {})
+    return render_template("login.html", error=None, theme_color=get_theme_color(), site_name=settings.get("site_name", "TAHMID CODEX"))
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+# ==================== DASHBOARD ====================
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    username = session["username"]
+    data = load_data()
+    settings = data.get("settings", {})
+    site_name = settings.get("site_name", "TAHMID CODEX")
+    user_servers = {k: v for k, v in data["servers"].items() if v.get("owner") == username}
+    changed = False
+    for name, cfg in user_servers.items():
+        pid = cfg.get("pid")
+        if pid and not is_process_alive(pid):
+            cfg["status"] = "stopped"
+            cfg["pid"] = None
+            data["servers"][name] = cfg
+            changed = True
+    if changed:
+        save_data(data)
+    running = sum(1 for v in user_servers.values() if v.get("status") == "running")
+    return render_template("dashboard.html", servers=user_servers, running=running, total=len(user_servers), username=username, site_name=site_name, theme_color=get_theme_color())
+
+@app.route("/api/stats")
+@login_required
+def system_stats():
+    cpu = psutil.cpu_percent(interval=0.1)
+    ram = psutil.virtual_memory().percent
+    disk = psutil.disk_usage("/").percent
+    return jsonify({"cpu": cpu, "ram": ram, "disk": disk})
+
+# ==================== SERVER CRUD ====================
+@app.route("/server/create", methods=["POST"])
+@login_required
+def create_server():
+    name = request.form.get("name", "").strip().replace(" ", "-")
+    runtime = request.form.get("runtime", "python")
+    if not name:
+        return redirect(url_for("dashboard"))
+    data = load_data()
+    if name in data["servers"]:
+        return redirect(url_for("dashboard"))
+    cfg = {
+        "name": name,
+        "owner": session["username"],
+        "runtime": runtime,
+        "status": "stopped",
+        "main_file": "",
+        "main_command": "",
+        "port": 8080,
+        "pid": None,
+        "created": datetime.now().isoformat()
+    }
+    data["servers"][name] = cfg
+    save_data(data)
+    (SERVERS_DIR / name / "extracted").mkdir(parents=True, exist_ok=True)
+    return redirect(url_for("server_detail", name=name))
+
+@app.route("/server/delete/<name>", methods=["POST"])
+@login_required
+def delete_server(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if cfg and cfg.get("owner") == session["username"]:
+        pid = cfg.get("pid")
+        if pid:
+            kill_process(pid)
+        if name in RUNNING_PROCESSES:
+            try:
+                RUNNING_PROCESSES[name]["proc"].terminate()
+                RUNNING_PROCESSES[name]["log_file"].close()
+            except Exception:
+                pass
+            del RUNNING_PROCESSES[name]
+        del data["servers"][name]
+        save_data(data)
+        shutil.rmtree(SERVERS_DIR / name, ignore_errors=True)
+    return redirect(url_for("dashboard"))
+
+@app.route("/server/<name>")
+@login_required
+def server_detail(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return "Server not found", 404
+    if cfg.get("owner") != session["username"]:
+        return "Access denied", 403
+    pid = cfg.get("pid")
+    if pid and not is_process_alive(pid):
+        cfg["status"] = "stopped"
+        cfg["pid"] = None
+        data["servers"][name] = cfg
+        save_data(data)
+    if "main_command" not in cfg:
+        cfg["main_command"] = ""
+    extract_dir = SERVERS_DIR / name / "extracted"
+    files = list_files(extract_dir)
+    return render_template("server.html", server_name=name, config=cfg, files=files, theme_color=get_theme_color())
+
+def list_files(directory, base=""):
+    result = []
+    if not directory.exists():
+        return result
+    try:
+        for entry in sorted(directory.iterdir(), key=lambda e: (e.is_file(), e.name)):
+            rel = f"{base}/{entry.name}" if base else entry.name
+            if entry.is_dir():
+                result.append({"name": entry.name, "path": rel, "type": "dir", "size": 0})
+                result.extend(list_files(entry, rel))
+            else:
+                result.append({"name": entry.name, "path": rel, "type": "file", "size": entry.stat().st_size})
+    except Exception:
+        pass
+    return result
+
+@app.route("/server/<name>/upload", methods=["POST"])
+@login_required
+def upload_file(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"success": False, "error": "Server not found"}), 404
+
+    if cfg.get("owner") != session["username"]:
+        return jsonify({"success": False, "error": "Access denied"}), 403
+
+    if "file" not in request.files:
+        return jsonify({"success": False, "error": "No file uploaded"}), 400
+
+    f = request.files["file"]
+    if f.filename == "":
+        return jsonify({"success": False, "error": "Empty filename"}), 400
+
+    extract_dir = SERVERS_DIR / name / "extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    upload_path = SERVERS_DIR / name / f"upload_{f.filename}"
+    f.save(upload_path)
+
+    extracted_files = []
+
+    if f.filename.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(upload_path, "r") as z:
+                for member in z.infolist():
+                    if member.filename.startswith(("/", "\\", "..", "../")):
+                        upload_path.unlink(missing_ok=True)
+                        return jsonify({"success": False, "error": "Invalid zip path"})
+
+                z.extractall(extract_dir)
+                for member in z.infolist():
+                    if not member.is_dir():
+                        extracted_files.append(member.filename)
+            upload_path.unlink(missing_ok=True)
+        except Exception as e:
+            upload_path.unlink(missing_ok=True)
+            return jsonify({"success": False, "error": f"Zip extraction failed: {str(e)}"}), 500
+    else:
+        dest = extract_dir / f.filename
+        shutil.move(str(upload_path), str(dest))
+        extracted_files = [f.filename]
+        if not cfg.get("main_file") and f.filename.endswith((".py", ".js", ".ts")):
+            cfg["main_file"] = f.filename
+            data["servers"][name] = cfg
+            save_data(data)
+
+    return jsonify({"success": True, "files": extracted_files, "count": len(extracted_files)})
+
+@app.route("/server/<name>/settings", methods=["POST"])
+@login_required
+def save_settings(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"success": False, "error": "Server not found"}), 404
+
+    if cfg.get("owner") != session["username"]:
+        return jsonify({"success": False, "error": "Access denied"}), 403
+
+    payload = request.get_json()
+    cfg["main_file"] = payload.get("main_file", cfg.get("main_file", ""))
+    cfg["main_command"] = payload.get("main_command", cfg.get("main_command", ""))
+    cfg["port"] = payload.get("port", cfg.get("port", 8080))
+    data["servers"][name] = cfg
+    save_data(data)
+    return jsonify({"success": True})
+
+@app.route("/server/<name>/start", methods=["POST"])
+@login_required
+def start_server(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"success": False, "error": "Server not found"}), 404
+
+    if cfg.get("owner") != session["username"]:
+        return jsonify({"success": False, "error": "Access denied"}), 403
+
+    pid = cfg.get("pid")
+    if pid and is_process_alive(pid):
+        return jsonify({"success": False, "error": "Already running"})
+
+    main_file = cfg.get("main_file") or "main.py"
+    main_cmd = cfg.get("main_command") or ""
+    extract_dir = SERVERS_DIR / name / "extracted"
+    main_path = extract_dir / main_file
+
+    if not main_path.exists():
+        return jsonify({"success": False, "error": f"{main_file} not found. Upload your files first."})
+
+    log_path = SERVERS_DIR / name / "logs.txt"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if main_cmd:
+        cmd = main_cmd.split()
+    else:
+        cmd = get_run_command(cfg.get("runtime", "python"), main_file)
+
+    env = os.environ.copy()
+    env["PORT"] = str(cfg.get("port", 8080))
+
+    try:
+        with open(log_path, "a") as lf:
+            lf.write(f"\n{'='*50}\n[{datetime.now().isoformat()}] Starting: {' '.join(cmd)}\n{'='*50}\n")
+        log_file = open(log_path, "a")
+        proc = subprocess.Popen(cmd, cwd=str(extract_dir), stdout=log_file, stderr=log_file, env=env, preexec_fn=os.setsid)
+        RUNNING_PROCESSES[name] = {"proc": proc, "log_file": log_file}
+        cfg["status"] = "running"
+        cfg["pid"] = proc.pid
+        data["servers"][name] = cfg
+        save_data(data)
+        return jsonify({"success": True, "pid": proc.pid})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+@app.route("/server/<name>/stop", methods=["POST"])
+@login_required
+def stop_server(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"success": False}), 404
+
+    if cfg.get("owner") != session["username"]:
+        return jsonify({"success": False}), 403
+
+    pid = cfg.get("pid")
+    stopped = False
+
+    if name in RUNNING_PROCESSES:
+        entry = RUNNING_PROCESSES[name]
+        proc = entry["proc"]
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            entry["log_file"].close()
+        except Exception:
+            pass
+        del RUNNING_PROCESSES[name]
+        stopped = True
+
+    if pid and not stopped:
+        kill_process(pid)
+
+    log_path = SERVERS_DIR / name / "logs.txt"
+    try:
+        with open(log_path, "a") as lf:
+            lf.write(f"[{datetime.now().isoformat()}] Server stopped\n")
+    except Exception:
+        pass
+
+    cfg["status"] = "stopped"
+    cfg["pid"] = None
+    data["servers"][name] = cfg
+    save_data(data)
+    return jsonify({"success": True})
+
+@app.route("/server/<name>/logs")
+@login_required
+def get_logs(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"logs": "Server not found"})
+
+    log_path = SERVERS_DIR / name / "logs.txt"
+    if not log_path.exists():
+        return jsonify({"logs": "No logs yet. Start the server to see output."})
+
+    try:
+        if log_path.stat().st_size > 1024 * 1024:
+            with open(log_path, "r", errors="replace") as f:
+                f.seek(-50000, 2)
+                content = f.read()
+            content = "... (showing last 50KB) ...\n" + content
+        else:
+            content = log_path.read_text(errors="replace")
+        lines = content.splitlines()
+        if len(lines) > 200:
+            lines = lines[-200:]
+            content = "... (showing last 200 lines) ...\n" + "\n".join(lines)
+        return jsonify({"logs": content or "No output yet."})
+    except Exception as e:
+        return jsonify({"logs": f"Error reading logs: {e}"})
+
+@app.route("/server/<name>/logs/clear", methods=["POST"])
+@login_required
+def clear_logs(name):
+    data = load_data()
+    cfg = data["servers"].get(name)
+    if not cfg:
+        return jsonify({"success": False})
+
+    log_path = SERVERS_DIR / name / "logs.txt"
+    try:
+        log_path.write_text("")
+    except Exception:
+        pass
+    return jsonify({"success": True})
+
 if __name__ == "__main__":
-    PORT = int(os.environ.get("PORT", 8000))
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), handler)
-    print(f"🚀 Nexus Server running on port {PORT}")
-    server.serve_forever()
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
